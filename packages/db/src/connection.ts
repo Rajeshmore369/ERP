@@ -13,13 +13,15 @@ const { Pool } = pg;
 
 export const databaseUrl = process.env.DATABASE_URL || 'postgresql://postgres:postgrespassword@localhost:5432/campus_erp';
 
+const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+
 /**
  * Migration & Owner Pool (connects as postgres/owner)
  */
 export const ownerPool = new Pool({
   connectionString: databaseUrl,
-  max: 10,
-  idleTimeoutMillis: 30000,
+  max: isTestEnv ? 3 : 10,
+  idleTimeoutMillis: isTestEnv ? 5000 : 30000,
 });
 
 /**
@@ -27,8 +29,8 @@ export const ownerPool = new Pool({
  */
 export const platformPool = new Pool({
   connectionString: databaseUrl,
-  max: 20,
-  idleTimeoutMillis: 30000,
+  max: isTestEnv ? 4 : 20,
+  idleTimeoutMillis: isTestEnv ? 5000 : 30000,
 });
 
 /**
@@ -36,8 +38,8 @@ export const platformPool = new Pool({
  */
 export const tenantPool = new Pool({
   connectionString: databaseUrl,
-  max: 50,
-  idleTimeoutMillis: 30000,
+  max: isTestEnv ? 8 : 50,
+  idleTimeoutMillis: isTestEnv ? 5000 : 30000,
 });
 
 export async function closePools(): Promise<void> {

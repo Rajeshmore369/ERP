@@ -17,9 +17,26 @@ export default function AdminDashboardPage() {
         title="College Overview"
         purpose="Summary metrics, active terms, and administrative quick actions"
         action={
-          <Button variant="primary" size="md">
-            New Academic Year
-          </Button>
+          <div className="flex gap-2">
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={() => {
+                if (typeof window !== 'undefined') window.location.href = '/workspace/summary';
+              }}
+            >
+              Summary Page
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              onClick={() => {
+                if (typeof window !== 'undefined') window.location.href = '/workspace';
+              }}
+            >
+              My Workspace
+            </Button>
+          </div>
         }
       />
 

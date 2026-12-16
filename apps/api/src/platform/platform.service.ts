@@ -104,8 +104,27 @@ export class PlatformService {
         [institutionId, userId, roleId]
       );
 
-      // 9. Turn on core modules and requested modules
+      // 9. Turn on core modules and requested modules (validating institution_types)
       const coreModulesRes = await query('SELECT code FROM module_catalog WHERE is_core = true');
+      if (dto.enabledModules && dto.enabledModules.length > 0) {
+        const reqModsRes = await query(
+          `SELECT code, name, institution_types FROM module_catalog WHERE code = ANY($1::text[])`,
+          [dto.enabledModules]
+        );
+        for (const m of reqModsRes.rows) {
+          if (m.institution_types && !m.institution_types.includes(dto.type)) {
+            throw new HttpException(
+              {
+                title: 'Incompatible Institution Type',
+                code: 'INCOMPATIBLE_TYPE',
+                message: `Module '${m.name}' is only available for: ${m.institution_types.join(', ')}`,
+              },
+              HttpStatus.BAD_REQUEST
+            );
+          }
+        }
+      }
+
       const modulesToEnable = new Set<string>([
         ...coreModulesRes.rows.map((r: any) => r.code),
         ...(dto.enabledModules || []),
@@ -243,10 +262,20 @@ export class PlatformService {
       // Upsert tenant_module
       await query(
         `INSERT INTO tenant_module (institution_id, module_code, enabled, expires_on, settings)
-         VALUES ($1, $2, $3, $4, $5)
+         VALUES ($1, $2, $3, $4, COALESCE($5::jsonb, '{}'::jsonb))
          ON CONFLICT (institution_id, module_code)
-         DO UPDATE SET enabled = $3, expires_on = $4, settings = COALESCE($5, tenant_module.settings), updated_at = now()`,
-        [institutionId, dto.moduleCode, dto.enabled, dto.expiresOn || null, dto.settings ? JSON.stringify(dto.settings) : null]
+         DO UPDATE SET
+           enabled = $3,
+           expires_on = $4,
+           settings = COALESCE($5::jsonb, tenant_module.settings),
+           activated_at = CASE WHEN $3 = true THEN now() ELSE tenant_module.activated_at END`,
+        [
+          institutionId,
+          dto.moduleCode,
+          dto.enabled,
+          dto.expiresOn || null,
+          dto.settings ? JSON.stringify(dto.settings) : null,
+        ]
       );
 
       return { success: true, moduleCode: dto.moduleCode, enabled: dto.enabled };
@@ -260,6 +289,235 @@ export class PlatformService {
     return this.platformDb.execute(async ({ query }) => {
       await query('UPDATE institution SET status = $1, updated_at = now() WHERE id = $2', [status, institutionId]);
       return { success: true, institutionId, status };
+    });
+  }
+
+  /**
+   * Platform Announcements (platform-owned, visible across colleges)
+   */
+  async listAnnouncements() {
+    return this.platformDb.execute(async ({ query }) => {
+      const res = await query(
+        `SELECT id, title, body, link, audience, starts_at, ends_at
+         FROM platform_announcement
+         ORDER BY starts_at DESC, id DESC`
+      );
+      return res.rows;
+    });
+  }
+
+  async createAnnouncement(dto: {
+    title: string;
+    body?: string;
+    link?: string;
+    audience?: string[];
+    starts_at?: string;
+    ends_at?: string | null;
+  }) {
+    return this.platformDb.execute(async ({ query }) => {
+      const res = await query(
+        `INSERT INTO platform_announcement (title, body, link, audience, starts_at, ends_at)
+         VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now()), $6::timestamptz)
+         RETURNING id, title, body, link, audience, starts_at, ends_at`,
+        [
+          dto.title.trim(),
+          dto.body ?? null,
+          dto.link ? dto.link.trim() : null,
+          dto.audience && dto.audience.length > 0 ? dto.audience : ['admin', 'faculty', 'student'],
+          dto.starts_at || null,
+          dto.ends_at ?? null,
+        ]
+      );
+      return res.rows[0];
+    });
+  }
+
+  /**
+   * Platform Console Support Tickets (BYPASSRLS via app_platform — sees tickets across all colleges)
+   */
+  async listSupportTickets(filters: {
+    institutionId?: string;
+    status?: string;
+    module?: string;
+    kind?: string;
+    search?: string;
+  }) {
+    return this.platformDb.execute(async ({ query }) => {
+      const params: any[] = [];
+      const add = (v: any) => {
+        params.push(v);
+        return `$${params.length}`;
+      };
+      const clauses: string[] = ['1=1'];
+
+      if (filters.institutionId && filters.institutionId !== 'all') {
+        const p = add(Number(filters.institutionId));
+        clauses.push(`st.institution_id = ${p}`);
+      }
+      if (filters.status && filters.status !== 'all') {
+        const p = add(filters.status.trim());
+        clauses.push(`st.status = ${p}`);
+      }
+      if (filters.module && filters.module !== 'all') {
+        const p = add(filters.module.trim().toLowerCase());
+        clauses.push(`LOWER(COALESCE(st.module, '')) = ${p}`);
+      }
+      if (filters.kind && filters.kind !== 'all') {
+        const p = add(filters.kind.trim());
+        clauses.push(`st.kind = ${p}`);
+      }
+      if (filters.search && filters.search.trim()) {
+        const p = add(`%${filters.search.trim()}%`);
+        clauses.push(`(st.subject ILIKE ${p} OR st.body ILIKE ${p} OR i.name ILIKE ${p})`);
+      }
+
+      const res = await query(
+        `SELECT st.id, st.institution_id, st.raised_by, st.module, st.subject, st.body,
+                st.kind, st.status, st.created_at, st.coordinator_id, st.resolved_at,
+                i.code AS institution_code, i.name AS institution_name,
+                COALESCE(mc.name, st.module, 'General') AS module_name,
+                TRIM(COALESCE(rp.first_name, '') || ' ' || COALESCE(rp.last_name, '')) AS raised_by_name,
+                TRIM(COALESCE(cp.first_name, '') || ' ' || COALESCE(cp.last_name, '')) AS coordinator_name,
+                ce.employee_code AS coordinator_employee_code
+         FROM support_ticket st
+         JOIN institution i ON i.id = st.institution_id
+         LEFT JOIN module_catalog mc ON mc.code = st.module
+         LEFT JOIN app_user ru ON ru.id = st.raised_by
+         LEFT JOIN person rp ON rp.id = ru.person_id
+         LEFT JOIN employee ce ON ce.id = st.coordinator_id
+         LEFT JOIN person cp ON cp.id = ce.person_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY st.id DESC`,
+        params
+      );
+
+      return {
+        data: res.rows,
+        total: res.rows.length,
+      };
+    });
+  }
+
+  async getSupportTicket(idRaw: string) {
+    const id = Number(idRaw);
+    if (!Number.isFinite(id) || id <= 0) {
+      throw new HttpException(
+        { title: 'Ticket Not Found', code: 'SUPPORT_TICKET_NOT_FOUND', message: `Ticket '${idRaw}' not found` },
+        HttpStatus.NOT_FOUND
+      );
+    }
+    return this.platformDb.execute(async ({ query }) => {
+      const res = await query(
+        `SELECT st.id, st.institution_id, st.raised_by, st.module, st.subject, st.body,
+                st.kind, st.status, st.created_at, st.coordinator_id, st.resolved_at,
+                i.code AS institution_code, i.name AS institution_name,
+                COALESCE(mc.name, st.module, 'General') AS module_name,
+                TRIM(COALESCE(rp.first_name, '') || ' ' || COALESCE(rp.last_name, '')) AS raised_by_name,
+                TRIM(COALESCE(cp.first_name, '') || ' ' || COALESCE(cp.last_name, '')) AS coordinator_name
+         FROM support_ticket st
+         JOIN institution i ON i.id = st.institution_id
+         LEFT JOIN module_catalog mc ON mc.code = st.module
+         LEFT JOIN app_user ru ON ru.id = st.raised_by
+         LEFT JOIN person rp ON rp.id = ru.person_id
+         LEFT JOIN employee ce ON ce.id = st.coordinator_id
+         LEFT JOIN person cp ON cp.id = ce.person_id
+         WHERE st.id = $1`,
+        [id]
+      );
+      if (res.rows.length === 0) {
+        throw new HttpException(
+          { title: 'Ticket Not Found', code: 'SUPPORT_TICKET_NOT_FOUND', message: `Ticket '${idRaw}' not found` },
+          HttpStatus.NOT_FOUND
+        );
+      }
+      return res.rows[0];
+    });
+  }
+
+  async updateSupportTicketStatus(idRaw: string, status: 'open' | 'in_progress' | 'resolved' | 'closed') {
+    const allowed = new Set(['open', 'in_progress', 'resolved', 'closed']);
+    if (!allowed.has(status)) {
+      throw new HttpException(
+        { title: 'Invalid Status', code: 'INVALID_TICKET_STATUS', message: `Invalid ticket status '${status}'` },
+        HttpStatus.BAD_REQUEST
+      );
+    }
+    const id = Number(idRaw);
+    if (!Number.isFinite(id) || id <= 0) {
+      throw new HttpException(
+        { title: 'Ticket Not Found', code: 'SUPPORT_TICKET_NOT_FOUND', message: `Ticket '${idRaw}' not found` },
+        HttpStatus.NOT_FOUND
+      );
+    }
+    return this.platformDb.execute(async ({ query }) => {
+      const upd = await query(
+        `UPDATE support_ticket
+         SET status = $1,
+             resolved_at = CASE
+               WHEN $1 IN ('resolved', 'closed') THEN COALESCE(resolved_at, now())
+               ELSE NULL
+             END
+         WHERE id = $2
+         RETURNING *`,
+        [status, id]
+      );
+      if (upd.rows.length === 0) {
+        throw new HttpException(
+          { title: 'Ticket Not Found', code: 'SUPPORT_TICKET_NOT_FOUND', message: `Ticket '${idRaw}' not found` },
+          HttpStatus.NOT_FOUND
+        );
+      }
+      return upd.rows[0];
+    });
+  }
+
+  /**
+   * Provision or inspect per-college integration_account rows (Twilio, Resend, WhatsApp, Razorpay)
+   * Secrets are stored strictly as secret-store references (secret_ref), never plain text.
+   */
+  async listCollegeIntegrations(institutionId: string) {
+    return this.platformDb.execute(async ({ query }) => {
+      const res = await query(
+        `SELECT id, institution_id, kind, provider, public_config, secret_ref, is_active
+         FROM integration_account
+         WHERE institution_id = $1 OR institution_id IS NULL
+         ORDER BY institution_id NULLS LAST, kind ASC`,
+        [Number(institutionId)]
+      );
+      return { data: res.rows };
+    });
+  }
+
+  async upsertCollegeIntegration(
+    institutionId: string,
+    dto: {
+      kind: 'payment' | 'email' | 'sms' | 'whatsapp';
+      provider: string;
+      public_config?: Record<string, any>;
+      secret_ref: string;
+      is_active?: boolean;
+    }
+  ) {
+    return this.platformDb.execute(async ({ query }) => {
+      const res = await query(
+        `INSERT INTO integration_account (institution_id, kind, provider, public_config, secret_ref, is_active)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+         ON CONFLICT (institution_id, kind, provider)
+         DO UPDATE SET
+           public_config = EXCLUDED.public_config,
+           secret_ref = EXCLUDED.secret_ref,
+           is_active = EXCLUDED.is_active
+         RETURNING id, institution_id, kind, provider, public_config, secret_ref, is_active`,
+        [
+          Number(institutionId),
+          dto.kind,
+          dto.provider.trim().toLowerCase(),
+          JSON.stringify(dto.public_config || {}),
+          dto.secret_ref.trim(),
+          dto.is_active !== false,
+        ]
+      );
+      return res.rows[0];
     });
   }
 }

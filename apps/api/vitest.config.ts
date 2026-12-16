@@ -6,6 +6,8 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     include: ['**/*.spec.ts', '**/*.test.ts'],
+    pool: 'threads',
+    maxWorkers: 4,
   },
   plugins: [
     swc.vite({

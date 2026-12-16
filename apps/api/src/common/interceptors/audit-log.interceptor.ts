@@ -35,16 +35,33 @@ export class AuditLogInterceptor implements NestInterceptor {
             const entity = segments.slice(0, 2).join('.');
 
             await withTenantTransaction(institutionId, async ({ query }) => {
+              const entityId = resData?.id && !isNaN(Number(resData.id))
+                ? Number(resData.id)
+                : req.params?.id && !isNaN(Number(req.params.id))
+                ? Number(req.params.id)
+                : null;
+
+              let sanitizedBody: Record<string, any> | null = null;
+              if (body && typeof body === 'object') {
+                const clone: Record<string, any> = { ...body };
+                for (const key of ['password', 'currentPassword', 'newPassword', 'confirmPassword', 'otp', 'token']) {
+                  if (key in clone) {
+                    clone[key] = '[REDACTED]';
+                  }
+                }
+                sanitizedBody = clone;
+              }
+
               await query(
-                `INSERT INTO audit_log (institution_id, actor_id, action, entity_type, entity_id, new_values)
+                `INSERT INTO audit_log (institution_id, user_id, action, entity, entity_id, diff)
                  VALUES ($1, $2, $3, $4, $5, $6)`,
                 [
                   institutionId,
-                  actorId,
+                  actorId ? Number(actorId) : null,
                   method,
                   entity || 'resource',
-                  resData?.id || (req.params?.id ? req.params.id : null),
-                  body ? JSON.stringify(body) : null,
+                  entityId,
+                  sanitizedBody ? JSON.stringify(sanitizedBody) : null,
                 ]
               );
             });

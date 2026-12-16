@@ -57,10 +57,11 @@ export class AuthService {
         );
       }
 
-      // Check access_lock
+      // Check access_lock (whole login lock: module_code IS NULL and unlocked_at IS NULL)
       const lockRes = await query(
         `SELECT id, reason FROM access_lock
-         WHERE institution_id = $1 AND app_user_id = $2 AND (valid_till IS NULL OR valid_till > now())`,
+         WHERE institution_id = $1 AND user_id = $2 AND module_code IS NULL AND unlocked_at IS NULL
+         LIMIT 1`,
         [institutionId, user.id]
       );
 
@@ -119,7 +120,7 @@ export class AuthService {
 
       // Fetch user permissions
       const permsRes = await query(
-        `SELECT DISTINCT p.code FROM role_permission rp
+        `SELECT DISTINCT COALESCE(p.code, p.module || '.' || p.action) AS code FROM role_permission rp
          JOIN permission p ON p.id = rp.permission_id
          JOIN user_role ur ON ur.role_id = rp.role_id
          WHERE ur.user_id = $1`,
@@ -127,11 +128,17 @@ export class AuthService {
       );
       const permissions = permsRes.rows.map((p: any) => p.code);
 
+      // Update last_login_at
+      await query('UPDATE app_user SET last_login_at = now() WHERE id = $1', [user.id]);
+
       // Record successful login
       await this.recordLoginActivity(institutionId, user.id, true, null, ipAddress, userAgent);
 
       const secret = process.env.JWT_SECRET || 'campus_erp_super_secret_jwt_key_2026_dev';
-      const tokenPayload = {
+      const isFullAdmin = roles.includes('College admin') || roles.includes('superadmin');
+      const useDbHydration = !isFullAdmin && permissions.length > 35;
+
+      const sessionPayload = {
         userId: user.id.toString(),
         personId: user.person_id.toString(),
         institutionId: institutionId.toString(),
@@ -140,12 +147,19 @@ export class AuthService {
         displayName: `${user.first_name} ${user.last_name || ''}`.trim(),
         roles,
         permissions,
+        issuedAtMs: Date.now(),
       };
 
-      const token = jwt.sign(tokenPayload, secret, { expiresIn: '12h' });
+      const jwtPayload = {
+        ...sessionPayload,
+        permissions: isFullAdmin ? ['*'] : useDbHydration ? [] : permissions,
+        ...(useDbHydration ? { permissionsFromDb: true } : {}),
+      };
+
+      const token = jwt.sign(jwtPayload, secret, { expiresIn: '12h' });
 
       return {
-        session: tokenPayload,
+        session: sessionPayload,
         token,
       };
     });

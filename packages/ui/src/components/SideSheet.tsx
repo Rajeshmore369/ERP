@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Button } from './Button.js';
 
 export interface SideSheetProps {
@@ -18,10 +18,26 @@ export const SideSheet: React.FC<SideSheetProps> = ({
   children,
   footer,
 }) => {
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden bg-black/40 flex justify-end">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-50 overflow-hidden bg-black/40 flex justify-end"
+    >
       <div className="w-full max-w-md sm:max-w-lg bg-white h-full shadow-2xl flex flex-col animate-in slide-in-from-right duration-200">
         {/* Header */}
         <div className="px-6 py-4 border-b border-[#D5DBD7] flex items-center justify-between">
@@ -32,7 +48,7 @@ export const SideSheet: React.FC<SideSheetProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="text-[#5D676E] hover:text-[#22272B] p-1.5 rounded hover:bg-[#F4F6F3]"
+            className="text-[#5D676E] hover:text-[#22272B] p-1.5 rounded hover:bg-[#F4F6F3] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
           >
             <span className="sr-only">Close</span>
             ✕
